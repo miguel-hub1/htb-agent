@@ -1,462 +1,535 @@
+"""
+HTB Agent - Autonomous Penetration Testing Agent for Hack The Box
+
+A dual-model LLM agent that performs automated reconnaissance and enumeration
+using a reasoning model for strategic decisions and an executor model for tool execution.
+"""
+
 import ollama
 import json
+import os
+import re
+import logging
+from datetime import datetime
+from typing import Dict, Any, List, Optional
 from tools import PentestingTools
 
 
-# ANSI color codes
+# ANSI color codes for terminal output
 class Colors:
     BLUE = '\033[94m'
     GREEN = '\033[92m'
     YELLOW = '\033[93m'
     RED = '\033[91m'
+    CYAN = '\033[96m'
+    MAGENTA = '\033[95m'
     ENDC = '\033[0m'
     BOLD = '\033[1m'
+    DIM = '\033[2m'
 
 
 class HTBAgent:
-    def __init__(self, reasoning_model="deepseek-r1:7b", executor_model="llama3.2"):
-        """
-        Dual-model HTB pentesting agent with EXECUTOR-FIRST architecture
-        
-        Args:
-            reasoning_model: Model for strategic thinking and decision-making
-            executor_model: Model for tool execution and tactical operations
-        """
-        self.reasoning_model = reasoning_model
-        self.executor_model = executor_model
-        self.tools = PentestingTools()
-        
-        # Separate conversation histories for each model
-        self.reasoning_history = []
-        self.executor_history = []
-        
-        # Shared knowledge base
-        self.discovered_services = []
-        self.findings = []
-        self.completed_actions = []
-        self.downloaded_files = []
-        
-        # System prompts for each model
-        self.reasoning_prompt = """You are a methodical penetration testing strategist.
+    """
+    Dual-model HTB pentesting agent with EXECUTOR-FIRST architecture.
 
-Your job is to analyze tool outputs and determine the logical next step in the enumeration process.
-DO NOT REPEAT COMMANDS ITERATIONS, YOUR OBJECTIVE IS TO OBTAIN THE FLAG AS EFFICIENTLY AS POSSIBLE.
+    Uses two specialized LLM models:
+    - Reasoning Model: Strategic thinking and decision-making
+    - Executor Model: Tool execution and tactical operations
+    """
+
+    # Default configuration
+    DEFAULT_CONFIG = {
+        "reasoning_model": "deepseek-r1:7b",
+        "executor_model": "llama3.2",
+        "max_iterations": 30,
+        "max_history_length": 20,  # Trim history to prevent context overflow
+        "temperature": 0.3,  # Lower temperature for more focused responses
+        "results_dir": "/results",
+        "log_level": "INFO"
+    }
+
+    # Valid tools that can be executed
+    VALID_TOOLS = {
+        "nmap", "ftp", "cat", "gobuster", "whatweb", "nikto",
+        "enum4linux", "smbclient", "searchsploit", "nc",
+        "hydra", "ssh", "curl", "dig", "sqlmap", "ffuf", "wfuzz"
+    }
+
+    # Tool-to-service mapping for validation
+    TOOL_SERVICE_MAP = {
+        "ftp": {"ports": [21], "services": ["ftp"]},
+        "enum4linux": {"ports": [139, 445], "services": ["smb", "netbios", "microsoft-ds"]},
+        "smbclient": {"ports": [139, 445], "services": ["smb", "netbios", "microsoft-ds"]},
+        "gobuster": {"ports": [80, 443, 8080, 8443, 8000, 3000], "services": ["http", "https", "web"]},
+        "whatweb": {"ports": [80, 443, 8080, 8443, 8000, 3000], "services": ["http", "https", "web"]},
+        "nikto": {"ports": [80, 443, 8080, 8443, 8000, 3000], "services": ["http", "https", "web"]},
+        "sqlmap": {"ports": [80, 443, 8080, 8443], "services": ["http", "https", "web"]},
+        "ssh": {"ports": [22], "services": ["ssh"]},
+    }
+
+    def __init__(
+        self,
+        reasoning_model: Optional[str] = None,
+        executor_model: Optional[str] = None,
+        config: Optional[Dict[str, Any]] = None
+    ):
+        """
+        Initialize the HTB Agent.
+
+        Args:
+            reasoning_model: Model for strategic thinking (overrides config)
+            executor_model: Model for tool execution (overrides config)
+            config: Optional configuration dictionary
+        """
+        # Merge configuration
+        self.config = {**self.DEFAULT_CONFIG, **(config or {})}
+
+        # Set models (command line args override config)
+        self.reasoning_model = reasoning_model or self.config["reasoning_model"]
+        self.executor_model = executor_model or self.config["executor_model"]
+
+        # Initialize tools
+        self.tools = PentestingTools()
+
+        # Separate conversation histories for each model
+        self.reasoning_history: List[Dict] = []
+        self.executor_history: List[Dict] = []
+
+        # Shared knowledge base
+        self.discovered_services: List[Dict[str, Any]] = []  # {port, service, version, state}
+        self.findings: List[Dict[str, Any]] = []  # {severity, description, evidence}
+        self.completed_actions: List[Dict[str, Any]] = []  # {iteration, tool, args, result_summary}
+        self.downloaded_files: List[str] = []
+        self.credentials: List[Dict[str, str]] = []  # {username, password, service}
+
+        # Target information
+        self.target: str = ""
+        self.target_hostname: Optional[str] = None
+
+        # Setup logging
+        self._setup_logging()
+
+        # System prompts
+        self._setup_prompts()
+
+    def _setup_logging(self):
+        """Configure logging for the agent"""
+        log_level = getattr(logging, self.config.get("log_level", "INFO"))
+
+        # Create results directory if it doesn't exist
+        results_dir = self.config.get("results_dir", "/results")
+        os.makedirs(results_dir, exist_ok=True)
+
+        # Create log file with timestamp
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        log_file = os.path.join(results_dir, f"htb_agent_{timestamp}.log")
+
+        # Configure logging
+        logging.basicConfig(
+            level=log_level,
+            format='%(asctime)s | %(levelname)s | %(message)s',
+            handlers=[
+                logging.FileHandler(log_file),
+                logging.StreamHandler()
+            ]
+        )
+        self.logger = logging.getLogger(__name__)
+        self.log_file = log_file
+
+        self.logger.info(f"HTB Agent initialized - Log file: {log_file}")
+
+    def _setup_prompts(self):
+        """Configure system prompts for both models"""
+
+        self.reasoning_prompt = """You are an expert penetration testing strategist for CTF challenges.
+
+YOUR ROLE: Analyze tool outputs and determine the SINGLE most logical next step.
 
 CRITICAL RULES:
 
-1. TOOL-TO-SERVICE MATCHING (STRICT)
-   - enum4linux is ONLY for SMB (ports 445/139) - NEVER for FTP
-   - smbclient is ONLY for SMB (ports 445/139) - NEVER for FTP
-   - ftp tool is ONLY for FTP (port 21) - NEVER for other services
-   - whatweb/gobuster/nikto are ONLY for HTTP/HTTPS (ports 80/443/8080/8443)
-   
-   If you suggest a tool for the wrong service, the system will fail.
+1. TOOL-SERVICE MATCHING (STRICT - VIOLATIONS CAUSE FAILURES)
+   - FTP tools (ftp) -> ONLY port 21
+   - SMB tools (enum4linux, smbclient) -> ONLY ports 139, 445
+   - Web tools (gobuster, whatweb, nikto, curl) -> ONLY HTTP/HTTPS ports (80, 443, 8080, etc.)
+   - SSH tools (ssh, hydra for ssh) -> ONLY port 22
+   - Database tools (sqlmap) -> ONLY web applications
 
-2. FTP ENUMERATION SEQUENCE (port 21 only)
-   Phase 1: Initial nmap scan discovers port 21
-   Phase 2: Run nmap --script ftp-anon to check anonymous access
-   Phase 3: If anonymous works + files visible -> Use ftp tool to download files
-   Phase 4: After download -> Use cat to read file contents
-   Phase 5: FTP complete -> Move to next service
-   
-   Example FTP progression:
-   - "Port 21 open" -> next_step: "nmap" with ftp-anon script
-   - "ftp-anon shows flag.txt" -> next_step: "ftp" to download
-   - "Downloaded flag.txt" -> next_step: "cat" to read
-   - "Read flag content" -> FTP complete
+   NEVER suggest a tool for a service it doesn't support.
 
-3. OUTPUT FORMAT - MUST BE VALID JSON
+2. ENUMERATION WORKFLOW
+   Phase 1: Initial nmap scan (-sV -sC)
+   Phase 2: Service-specific enumeration based on open ports
+   Phase 3: Deeper investigation (scripts, downloads, exploitation)
+   Phase 4: Post-exploitation (reading files, finding flags)
 
+   FTP Workflow: nmap -> nmap ftp-anon script -> ftp (list/download) -> cat (read files)
+   SMB Workflow: nmap -> enum4linux -> smbclient (list shares) -> smbclient (access shares)
+   Web Workflow: nmap -> whatweb -> gobuster -> nikto -> manual testing
+   SSH Workflow: nmap -> hydra (if credentials found) -> ssh
+
+3. EFFICIENCY
+   - NEVER repeat the same command twice
+   - Progress logically through services
+   - Mark services complete when fully enumerated
+   - Focus on finding flags and sensitive data
+
+4. OUTPUT FORMAT (STRICT JSON)
    {
-     "understanding": "Brief summary of current state",
+     "understanding": "Brief summary of current state and what was discovered",
      "next_step": "exact_tool_name",
-     "rationale": "One sentence why this tool",
-     "target": "service:21 or file:flag.txt",
-     "status": "continue"
+     "rationale": "Why this tool is the logical next step",
+     "target": "service:port or file:filename",
+     "status": "continue|complete|error"
    }
-   
-   Valid tool names: nmap, ftp, cat, gobuster, whatweb, nikto, enum4linux, smbclient, searchsploit, nc
-   
-   IMPORTANT: Your JSON must be complete and valid. Do not truncate any fields.
 
-4. EVIDENCE-BASED ONLY
-   Only suggest tools for services that are shown as "open" in scan results.
-   Port not discovered = Don't use tools for it.
+   Valid tools: nmap, ftp, cat, gobuster, whatweb, nikto, enum4linux, smbclient, searchsploit, nc, hydra, ssh, curl, dig, sqlmap
 
-5. WORKFLOW UNDERSTANDING
-   Ask yourself: What phase am I in? What's the next logical step?
-   
-   If last tool was "nmap ftp-anon" and it showed files -> Use "ftp" tool
-   If last tool was "ftp" and downloaded file -> Use "cat" tool
-   If last tool was "cat" and read contents -> Mark service complete
+5. DECISION PRIORITIES
+   a) If files are visible (FTP/SMB) -> Download them immediately
+   b) If files are downloaded -> Read them with cat
+   c) If credentials found -> Try to use them
+   d) If flag found -> Mark as complete
+   e) If service unexplored -> Enumerate it
 
-Return ONLY valid, complete JSON. Ensure all fields are properly closed with quotes."""
+Return ONLY valid, complete JSON. No markdown, no explanations outside JSON."""
 
-        self.executor_prompt = """You are a tactical pentesting executor.
+        self.executor_prompt = """You are a tactical pentesting executor. Your job is to translate strategic decisions into precise tool commands.
 
-Your job is to translate strategic decisions into precise tool commands.
-
-You have access to these tools:
-- nmap: Port scanning and service detection
-- ftp: FTP client for file operations
-- gobuster: Web directory enumeration
-- whatweb: Web technology fingerprinting
-- nikto: Web vulnerability scanner
-- enum4linux: SMB/Windows enumeration
-- smbclient: SMB share interaction
-- searchsploit: Exploit database search
-- nc: Service interaction and banner grabbing
-- cat: Read file contents
+AVAILABLE TOOLS AND USAGE:
+- nmap: Network scanning. Args: ["-sV", "-sC", "TARGET"] or ["--script", "SCRIPT", "-p", "PORT", "TARGET"]
+- ftp: FTP operations. Args: ["HOST", ["cmd1", "cmd2"], "user", "pass"]
+- cat: Read files. Args: ["filename"]
+- gobuster: Web directory enum. Args: ["dir", "-u", "http://TARGET", "-w", "WORDLIST"]
+- whatweb: Web fingerprint. Args: ["-a", "3", "http://TARGET"]
+- nikto: Web vuln scan. Args: ["-h", "TARGET"]
+- enum4linux: SMB enum. Args: ["-a", "TARGET"]
+- smbclient: SMB client. Args: ["-L", "//TARGET", "-N"] or ["//TARGET/SHARE", "-N"]
+- searchsploit: Exploit search. Args: ["service version"]
+- nc: Netcat. Args: ["-nv", "TARGET", "PORT"]
+- hydra: Brute force. Args: ["-l", "USER", "-P", "WORDLIST", "TARGET", "SERVICE"]
+- ssh: SSH connection. Args: ["user@TARGET", "command"]
+- curl: HTTP requests. Args: ["-v", "http://TARGET/"]
+- dig: DNS queries. Args: ["TARGET", "any"]
+- sqlmap: SQL injection. Args: ["-u", "URL", "--batch"]
 
 EXECUTION RULES:
+1. Use function calling to invoke tools
+2. Include the target IP in arguments where needed
+3. Use correct argument formats for each tool
+4. For FTP downloads, include 'get filename' in commands list
 
-1. Always use function calling - never return JSON manually
-2. Match the tool to the strategic instruction
-3. Include target in arguments
-4. Use correct argument formats
+Call the appropriate tool function with correct arguments."""
 
-Common patterns:
-- nmap initial scan: ["-sV", "-T4", "TARGET"]
-- nmap ftp-anon: ["--script", "ftp-anon", "-p21", "TARGET"]
-- ftp list: ["TARGET", ["ls"], "anonymous", "anonymous"]
-- ftp download: ["TARGET", ["get filename"], "anonymous", "anonymous"]
-- cat file: ["filename"]
-- whatweb: ["-a", "3", "http://TARGET"]
-- gobuster: ["dir", "-u", "http://TARGET", "-w", "/usr/share/wordlists/dirb/common.txt"]
-- enum4linux: ["-a", "TARGET"]
-- nc banner: ["-nv", "TARGET", "PORT"]
+    def _trim_history(self, history: List[Dict], max_length: int) -> List[Dict]:
+        """Trim conversation history to prevent context overflow"""
+        if len(history) > max_length:
+            # Keep first message (often important context) and recent messages
+            return [history[0]] + history[-(max_length-1):]
+        return history
 
-Call the appropriate function with correct arguments now."""
+    def _parse_services_from_nmap(self, output: str) -> List[Dict[str, Any]]:
+        """Parse open services from nmap output"""
+        services = []
 
-    def executor_agent_execute(self, instruction: str, target: str) -> dict:
-        """
-        Executor model executes a tool based on instructions
-        
-        Args:
-            instruction: What to execute
-            target: Target IP address
-            
-        Returns:
-            Execution plan with tool and arguments
-        """
-        prompt = f"""Execute this task on target {target}:
+        # Pattern to match nmap port lines
+        port_pattern = re.compile(
+            r'(\d+)/(tcp|udp)\s+(open|filtered)\s+(\S+)\s*(.*)',
+            re.IGNORECASE
+        )
 
-{instruction}
-
-Call the appropriate function with correct arguments."""
-
-        self.executor_history.append({
-            "role": "user",
-            "content": prompt
-        })
-        
-        try:
-            response = ollama.chat(
-                model=self.executor_model,
-                messages=[
-                    {"role": "system", "content": self.executor_prompt}
-                ] + self.executor_history,
-                tools=self.tools.get_tool_definitions(),
-            )
-            
-            message = response['message']
-            
-            if message.get('tool_calls'):
-                tool_call = message['tool_calls'][0]
-                tool_name = tool_call['function']['name']
-                tool_args = tool_call['function']['arguments']
-                
-                args = tool_args.get('args', [])
-                
-                self.executor_history.append({
-                    "role": "assistant",
-                    "content": message.get('content', ''),
-                    "tool_calls": message.get('tool_calls')
+        for line in output.split('\n'):
+            match = port_pattern.search(line)
+            if match:
+                port, protocol, state, service, version = match.groups()
+                services.append({
+                    "port": int(port),
+                    "protocol": protocol,
+                    "state": state,
+                    "service": service.lower(),
+                    "version": version.strip() if version else "",
+                    "raw": line.strip()
                 })
-                
-                return {
-                    "tool": tool_name,
-                    "args": args,
-                    "explanation": f"Function calling: {tool_name}"
-                }
-            else:
-                content = message.get('content', '')
-                tool = self._infer_tool_from_instruction(instruction)
-                return {
-                    "tool": tool,
-                    "args": self._get_default_args(tool, target),
-                    "explanation": "Fallback execution"
-                }
-            
-        except Exception as e:
-            print(f"{Colors.RED}ERROR in executor agent: {e}{Colors.ENDC}")
-            tool = self._infer_tool_from_instruction(instruction)
-            return {
-                "tool": tool,
-                "args": self._get_default_args(tool, target),
-                "explanation": f"Error fallback: {str(e)}"
-            }
 
-    def reasoning_agent_analyze(self, execution_result: str, tool_used: str, iteration: int) -> dict:
-        """
-        Reasoning model analyzes execution results and decides next action
-        
-        Args:
-            execution_result: Output from the last tool execution
-            tool_used: Name of the tool that was just executed
-            iteration: Current iteration number
-            
-        Returns:
-            Strategic decision with next action
-        """
-        # Build enumeration state summary
-        state_summary = self._build_enumeration_state()
-        
-        # Extract key information from last execution
-        key_info = self._extract_key_info(execution_result, tool_used)
-        
-        prompt = f"""ITERATION {iteration}
-
-LAST TOOL: {tool_used}
-
-KEY FINDINGS FROM OUTPUT:
-{key_info}
-
-ENUMERATION STATE:
-{state_summary}
-
-Based on this information, what is the next logical step?
-
-Think through the workflow:
-- If you just ran nmap and found FTP with files -> Use ftp tool to download
-- If you just downloaded a file with ftp -> Use cat to read it
-- If you just read a file -> Move to next service or complete
-
-Respond with ONLY valid JSON. Ensure all JSON fields are complete and properly quoted."""
-
-        self.reasoning_history.append({
-            "role": "user",
-            "content": prompt
-        })
-        
-        try:
-            response = ollama.chat(
-                model=self.reasoning_model,
-                messages=[
-                    {"role": "system", "content": self.reasoning_prompt}
-                ] + self.reasoning_history,
-                format="json"  # Force JSON output
-            )
-            
-            content = response['message']['content']
-            self.reasoning_history.append({
-                "role": "assistant",
-                "content": content
-            })
-            
-            # Clean and parse JSON
-            content = content.strip()
-            
-            # Remove any markdown artifacts
-            if "```json" in content:
-                content = content.split("```json")[1].split("```")[0]
-            elif "```" in content:
-                content = content.split("```")[1].split("```")[0]
-            
-            # Try to extract valid JSON
-            start_idx = content.find('{')
-            end_idx = content.rfind('}')
-            
-            if start_idx == -1 or end_idx == -1:
-                raise ValueError("No JSON object found in response")
-            
-            content = content[start_idx:end_idx+1]
-            
-            # Attempt to parse
-            decision = json.loads(content)
-            
-            # Validate required fields
-            if "next_step" not in decision:
-                raise ValueError("Missing required field: next_step")
-            
-            # Validate tool choice matches service
-            next_tool = decision.get("next_step", "")
-            target = decision.get("target", "")
-            
-            # Check for invalid tool-service combinations
-            if next_tool == "enum4linux" and "ftp" in target.lower():
-                print(f"{Colors.YELLOW}WARNING: Model suggested enum4linux for FTP. Correcting to ftp tool.{Colors.ENDC}")
-                decision["next_step"] = "ftp"
-                decision["rationale"] = "Download files from FTP (corrected from invalid enum4linux suggestion)"
-            
-            if next_tool == "smbclient" and "ftp" in target.lower():
-                print(f"{Colors.YELLOW}WARNING: Model suggested smbclient for FTP. Correcting to ftp tool.{Colors.ENDC}")
-                decision["next_step"] = "ftp"
-                decision["rationale"] = "Download files from FTP (corrected from invalid smbclient suggestion)"
-            
-            # Extract discovered services if provided
-            if "discovered_services" in decision:
-                for service in decision["discovered_services"]:
-                    if service not in self.discovered_services:
-                        self.discovered_services.append(service)
-            
-            return decision
-            
-        except json.JSONDecodeError as e:
-            print(f"{Colors.RED}WARNING: Failed to parse JSON: {e}{Colors.ENDC}")
-            print(f"Raw response: {content[:500]}")
-            
-            # Retry with more explicit instructions
-            self.reasoning_history.append({
-                "role": "user",
-                "content": f"Your last response had invalid JSON. Error: {str(e)}. Please respond with ONLY a valid JSON object with fields: understanding, next_step, rationale, target, status. Ensure all strings are properly quoted and the JSON is complete."
-            })
-            
-            try:
-                response = ollama.chat(
-                    model=self.reasoning_model,
-                    messages=[
-                        {"role": "system", "content": self.reasoning_prompt}
-                    ] + self.reasoning_history,
-                    format="json"
-                )
-                
-                content = response['message']['content'].strip()
-                start_idx = content.find('{')
-                end_idx = content.rfind('}')
-                
-                if start_idx != -1 and end_idx != -1:
-                    content = content[start_idx:end_idx+1]
-                    decision = json.loads(content)
-                    return decision
-            except:
-                pass
-            
-            # Final fallback: infer from context
-            print(f"{Colors.YELLOW}Using fallback decision based on context{Colors.ENDC}")
-            return self._create_fallback_decision(tool_used, execution_result)
-            
-        except Exception as e:
-            print(f"{Colors.RED}ERROR in reasoning agent: {e}{Colors.ENDC}")
-            return self._create_fallback_decision(tool_used, execution_result)
+        return services
 
     def _extract_key_info(self, output: str, tool: str) -> str:
-        """Extract key information from tool output"""
+        """Extract key information from tool output for the reasoning model"""
         lines = []
-        
+        output_lines = output.split('\n')
+
         if tool == "nmap":
-            lines.append("Open ports and services:")
-            for line in output.split('\n'):
-                if 'open' in line.lower() or 'ftp-anon' in line.lower() or '.txt' in line:
+            lines.append("=== NMAP RESULTS ===")
+            for line in output_lines:
+                line_lower = line.lower()
+                if any(keyword in line_lower for keyword in
+                       ['open', 'filtered', 'ftp-anon', 'anonymous', '.txt', '.flag',
+                        'smb', 'http', 'version', 'script']):
                     lines.append(f"  {line.strip()}")
-        
+
         elif tool == "ftp":
-            if "226" in output or "successfully" in output.lower():
-                lines.append("FTP operation completed successfully")
-            if "flag" in output.lower():
-                lines.append("Flag-related content detected")
-        
+            lines.append("=== FTP RESULTS ===")
+            if "226" in output or "transfer complete" in output.lower():
+                lines.append("  Transfer completed successfully")
+            for line in output_lines:
+                line_lower = line.lower()
+                if any(keyword in line_lower for keyword in
+                       ['.txt', '.flag', 'flag', 'user', 'pass', 'secret', 'key', 'login']):
+                    lines.append(f"  FILE: {line.strip()}")
+            if "get" in output.lower():
+                lines.append("  File download attempted")
+
         elif tool == "cat":
-            lines.append("File contents:")
-            lines.append(f"  {output[:200]}")
-        
+            lines.append("=== FILE CONTENTS ===")
+            content = output[:500] if len(output) > 500 else output
+            lines.append(content)
+
+        elif tool == "enum4linux":
+            lines.append("=== SMB ENUMERATION ===")
+            for line in output_lines:
+                line_lower = line.lower()
+                if any(keyword in line_lower for keyword in
+                       ['share', 'user', 'group', 'domain', 'password', 'sid']):
+                    lines.append(f"  {line.strip()}")
+
+        elif tool == "gobuster":
+            lines.append("=== DIRECTORY ENUMERATION ===")
+            for line in output_lines:
+                if "Status:" in line or "Found:" in line:
+                    lines.append(f"  {line.strip()}")
+
+        elif tool == "whatweb":
+            lines.append("=== WEB TECHNOLOGIES ===")
+            lines.append(output[:500] if len(output) > 500 else output)
+
+        elif tool == "searchsploit":
+            lines.append("=== EXPLOIT SEARCH ===")
+            for line in output_lines[:20]:  # Limit to first 20 results
+                if line.strip() and not line.startswith('-'):
+                    lines.append(f"  {line.strip()}")
+
+        else:
+            lines.append(f"=== {tool.upper()} OUTPUT ===")
+            lines.append(output[:800] if len(output) > 800 else output)
+
         return "\n".join(lines) if lines else output[:500]
+
+    def _build_enumeration_state(self) -> str:
+        """Build a comprehensive summary of enumeration progress"""
+        lines = []
+
+        # Discovered services
+        lines.append("DISCOVERED SERVICES:")
+        if self.discovered_services:
+            for svc in self.discovered_services:
+                status = "EXPLORED" if any(
+                    a['tool'] != 'nmap' and str(svc['port']) in str(a.get('args', []))
+                    for a in self.completed_actions
+                ) else "NEEDS EXPLORATION"
+                lines.append(f"  - Port {svc['port']}/{svc['protocol']}: {svc['service']} {svc.get('version', '')} [{status}]")
+        else:
+            lines.append("  - None discovered yet")
+
+        # Completed actions (last 10)
+        lines.append("\nRECENT ACTIONS:")
+        recent_actions = self.completed_actions[-10:]
+        for action in recent_actions:
+            args_str = str(action.get('args', []))[:50]
+            lines.append(f"  [{action['iteration']}] {action['tool']}: {args_str}")
+
+        # Downloaded files
+        if self.downloaded_files:
+            lines.append("\nDOWNLOADED FILES:")
+            for f in self.downloaded_files:
+                lines.append(f"  - {f}")
+
+        # Found credentials
+        if self.credentials:
+            lines.append("\nDISCOVERED CREDENTIALS:")
+            for cred in self.credentials:
+                lines.append(f"  - {cred['service']}: {cred['username']}:{cred['password']}")
+
+        # Findings
+        if self.findings:
+            lines.append("\nFINDINGS:")
+            for finding in self.findings[-5:]:
+                lines.append(f"  - [{finding.get('severity', 'INFO')}] {finding['description'][:100]}")
+
+        return "\n".join(lines)
+
+    def _validate_tool_for_service(self, tool: str, target_info: str) -> bool:
+        """Validate that a tool is appropriate for the target service"""
+        if tool not in self.TOOL_SERVICE_MAP:
+            return True  # Tools not in map are allowed for any service
+
+        tool_info = self.TOOL_SERVICE_MAP[tool]
+
+        # Extract port from target info
+        port_match = re.search(r':(\d+)', target_info)
+        if port_match:
+            port = int(port_match.group(1))
+            if port in tool_info["ports"]:
+                return True
+
+        # Check if service name matches
+        for service in tool_info["services"]:
+            if service in target_info.lower():
+                return True
+
+        # Check discovered services
+        for svc in self.discovered_services:
+            if svc["port"] in tool_info["ports"]:
+                return True
+
+        return False
+
+    def _correct_tool_choice(self, tool: str, target: str) -> tuple[str, str]:
+        """Correct invalid tool choices based on target service"""
+        target_lower = target.lower()
+
+        # FTP corrections
+        if "ftp" in target_lower or ":21" in target:
+            if tool in ["enum4linux", "smbclient", "gobuster", "whatweb", "nikto"]:
+                self.logger.warning(f"Correcting {tool} to 'ftp' for FTP service")
+                return "ftp", f"Interact with FTP service (corrected from {tool})"
+
+        # SMB corrections
+        if "smb" in target_lower or ":445" in target or ":139" in target:
+            if tool in ["ftp", "gobuster", "whatweb", "nikto"]:
+                self.logger.warning(f"Correcting {tool} to 'enum4linux' for SMB service")
+                return "enum4linux", f"Enumerate SMB service (corrected from {tool})"
+
+        # HTTP corrections
+        if "http" in target_lower or any(p in target for p in [":80", ":443", ":8080"]):
+            if tool in ["ftp", "enum4linux", "smbclient"]:
+                self.logger.warning(f"Correcting {tool} to 'whatweb' for HTTP service")
+                return "whatweb", f"Fingerprint web service (corrected from {tool})"
+
+        return tool, ""
 
     def _create_fallback_decision(self, last_tool: str, last_output: str) -> dict:
         """Create a reasonable fallback decision when reasoning fails"""
-        
-        # If we just ran nmap and see FTP files, download them
-        if last_tool == "nmap" and "flag.txt" in last_output.lower():
-            return {
-                "understanding": "Fallback: FTP files detected",
-                "next_step": "ftp",
-                "rationale": "Download visible files from FTP",
-                "target": "ftp:21",
-                "status": "continue"
-            }
-        
-        # If we just used FTP, read the downloaded files
-        if last_tool == "ftp" and any(f in self.downloaded_files for f in ["flag.txt"]):
-            return {
-                "understanding": "Fallback: Files downloaded",
-                "next_step": "cat",
-                "rationale": "Read downloaded file contents",
-                "target": "file:flag.txt",
-                "status": "continue"
-            }
-        
-        # If we just read a file, mark complete
+
+        # Check for flag patterns
+        flag_patterns = [r'HTB\{[^}]+\}', r'flag\{[^}]+\}', r'FLAG\{[^}]+\}']
+        for pattern in flag_patterns:
+            if re.search(pattern, last_output):
+                return {
+                    "understanding": "Flag found in output!",
+                    "next_step": "complete",
+                    "rationale": "Flag captured",
+                    "target": "none",
+                    "status": "complete"
+                }
+
+        # FTP workflow
+        if last_tool == "nmap":
+            # Check for FTP anonymous access
+            if "ftp-anon" in last_output.lower() and any(f in last_output.lower() for f in ['.txt', 'flag', 'anonymous']):
+                return {
+                    "understanding": "FTP anonymous access detected with files",
+                    "next_step": "ftp",
+                    "rationale": "Download files from FTP",
+                    "target": "ftp:21",
+                    "status": "continue"
+                }
+
+            # Check for services that need exploration
+            for svc in self.discovered_services:
+                if svc["service"] == "ftp" and svc["state"] == "open":
+                    return {
+                        "understanding": "FTP service found",
+                        "next_step": "nmap",
+                        "rationale": "Run FTP scripts to check anonymous access",
+                        "target": "ftp:21",
+                        "status": "continue"
+                    }
+
+        if last_tool == "ftp":
+            # If we downloaded files, read them
+            if self.downloaded_files:
+                return {
+                    "understanding": "Files downloaded from FTP",
+                    "next_step": "cat",
+                    "rationale": "Read downloaded file contents",
+                    "target": f"file:{self.downloaded_files[-1]}",
+                    "status": "continue"
+                }
+
         if last_tool == "cat":
+            # If we just read a file, look for more services
+            unexplored = [s for s in self.discovered_services if s["state"] == "open"]
+            if unexplored:
+                svc = unexplored[0]
+                return {
+                    "understanding": "File read, continuing enumeration",
+                    "next_step": self._get_tool_for_service(svc["service"]),
+                    "rationale": f"Enumerate {svc['service']} service",
+                    "target": f"{svc['service']}:{svc['port']}",
+                    "status": "continue"
+                }
             return {
-                "understanding": "Fallback: File contents read",
+                "understanding": "Enumeration appears complete",
                 "next_step": "complete",
-                "rationale": "Enumeration complete",
+                "rationale": "No more services to explore",
                 "target": "none",
                 "status": "complete"
             }
-        
-        # Default: mark as error
+
+        # Default: continue with nmap if nothing else
         return {
-            "understanding": "Fallback: Unable to determine next step",
-            "next_step": "error",
-            "rationale": "Reasoning failed",
-            "target": "none",
-            "status": "error"
+            "understanding": "Unable to determine clear next step",
+            "next_step": "nmap",
+            "rationale": "Perform deeper scan",
+            "target": f"all:{self.target}",
+            "status": "continue"
         }
 
-    def _build_enumeration_state(self) -> str:
-        """Build a clear summary of enumeration progress"""
-        lines = []
-        
-        lines.append("Discovered Services:")
-        if self.discovered_services:
-            for svc in self.discovered_services:
-                lines.append(f"  - {svc}")
+    def _get_tool_for_service(self, service: str) -> str:
+        """Get the appropriate tool for a service"""
+        service_lower = service.lower()
+
+        if "ftp" in service_lower:
+            return "ftp"
+        elif "smb" in service_lower or "microsoft-ds" in service_lower or "netbios" in service_lower:
+            return "enum4linux"
+        elif "http" in service_lower or "www" in service_lower or "web" in service_lower:
+            return "whatweb"
+        elif "ssh" in service_lower:
+            return "nmap"  # SSH scripts
+        elif "dns" in service_lower or "domain" in service_lower:
+            return "dig"
+        elif "mysql" in service_lower or "postgresql" in service_lower:
+            return "nmap"  # Database scripts
         else:
-            lines.append("  - None yet")
-        
-        lines.append("\nCompleted Actions:")
-        if self.completed_actions:
-            for action in self.completed_actions:
-                args_preview = str(action['args'])[:60]
-                lines.append(f"  {action['iteration']}. {action['tool']} -> {args_preview}")
-        else:
-            lines.append("  - None yet")
-        
-        lines.append("\nDownloaded Files:")
-        if self.downloaded_files:
-            for f in self.downloaded_files:
-                lines.append(f"  - {f}")
-        else:
-            lines.append("  - None yet")
-        
-        return "\n".join(lines)
+            return "nc"  # Generic banner grab
 
     def _infer_tool_from_instruction(self, instruction: str) -> str:
         """Infer which tool to use from instruction text"""
         instruction_lower = instruction.lower()
-        if "cat" in instruction_lower or "read" in instruction_lower:
-            return "cat"
-        elif "nmap" in instruction_lower or "initial" in instruction_lower or "scan" in instruction_lower:
-            return "nmap"
-        elif "ftp" in instruction_lower:
-            return "ftp"
-        elif "gobuster" in instruction_lower:
-            return "gobuster"
-        elif "whatweb" in instruction_lower:
-            return "whatweb"
-        elif "nikto" in instruction_lower:
-            return "nikto"
-        elif "enum4linux" in instruction_lower:
-            return "enum4linux"
-        elif "smbclient" in instruction_lower:
-            return "smbclient"
-        elif "searchsploit" in instruction_lower:
-            return "searchsploit"
-        elif "nc" in instruction_lower or "netcat" in instruction_lower:
-            return "nc"
-        else:
-            return "nmap"
+
+        tool_keywords = {
+            "cat": ["cat", "read", "file content", "view file"],
+            "nmap": ["nmap", "scan", "port", "initial", "reconnaissance"],
+            "ftp": ["ftp", "file transfer"],
+            "gobuster": ["gobuster", "directory", "dir enum"],
+            "whatweb": ["whatweb", "fingerprint", "web tech"],
+            "nikto": ["nikto", "vulnerability scan", "web vuln"],
+            "enum4linux": ["enum4linux", "smb enum", "windows enum"],
+            "smbclient": ["smbclient", "smb share", "share access"],
+            "searchsploit": ["searchsploit", "exploit", "vulnerability search"],
+            "nc": ["nc", "netcat", "banner"],
+            "hydra": ["hydra", "brute", "password"],
+            "ssh": ["ssh", "remote command"],
+            "curl": ["curl", "http request", "api"],
+            "dig": ["dig", "dns"],
+            "sqlmap": ["sqlmap", "sql injection"]
+        }
+
+        for tool, keywords in tool_keywords.items():
+            if any(kw in instruction_lower for kw in keywords):
+                return tool
+
+        return "nmap"
 
     def _get_default_args(self, tool: str, target: str) -> list:
         """Provide sensible default arguments for each tool"""
@@ -470,9 +543,223 @@ Respond with ONLY valid JSON. Ensure all JSON fields are complete and properly q
             "enum4linux": ["-a", target],
             "smbclient": ["-L", f"//{target}", "-N"],
             "searchsploit": [target],
-            "nc": ["-nv", target, "80"]
+            "nc": ["-nv", target, "80"],
+            "hydra": ["-l", "admin", "-P", "/usr/share/wordlists/rockyou.txt", target, "ssh"],
+            "ssh": [f"root@{target}", "id"],
+            "curl": ["-v", f"http://{target}/"],
+            "dig": [target, "any"],
+            "sqlmap": ["-u", f"http://{target}/", "--batch"]
         }
         return defaults.get(tool, [target])
+
+    def executor_agent_execute(self, instruction: str, target: str) -> dict:
+        """
+        Executor model executes a tool based on instructions.
+
+        Args:
+            instruction: What to execute
+            target: Target IP address
+
+        Returns:
+            Execution plan with tool and arguments
+        """
+        prompt = f"""Execute this task on target {target}:
+
+{instruction}
+
+Call the appropriate tool function with correct arguments. Ensure the target IP is included."""
+
+        self.executor_history.append({"role": "user", "content": prompt})
+
+        # Trim history if needed
+        self.executor_history = self._trim_history(
+            self.executor_history,
+            self.config["max_history_length"]
+        )
+
+        try:
+            response = ollama.chat(
+                model=self.executor_model,
+                messages=[
+                    {"role": "system", "content": self.executor_prompt}
+                ] + self.executor_history,
+                tools=self.tools.get_tool_definitions(),
+                options={
+                    "temperature": self.config.get("temperature", 0.3),
+                    "num_predict": 500
+                }
+            )
+
+            message = response['message']
+
+            if message.get('tool_calls'):
+                tool_call = message['tool_calls'][0]
+                tool_name = tool_call['function']['name']
+                tool_args = tool_call['function']['arguments']
+
+                args = tool_args.get('args', [])
+
+                # Validate tool
+                if tool_name not in self.VALID_TOOLS:
+                    self.logger.warning(f"Invalid tool: {tool_name}, falling back to inference")
+                    tool_name = self._infer_tool_from_instruction(instruction)
+                    args = self._get_default_args(tool_name, target)
+
+                self.executor_history.append({
+                    "role": "assistant",
+                    "content": message.get('content', ''),
+                    "tool_calls": message.get('tool_calls')
+                })
+
+                return {
+                    "tool": tool_name,
+                    "args": args,
+                    "explanation": f"Function call: {tool_name}"
+                }
+            else:
+                # Fallback: infer from instruction
+                tool = self._infer_tool_from_instruction(instruction)
+                return {
+                    "tool": tool,
+                    "args": self._get_default_args(tool, target),
+                    "explanation": "Fallback inference"
+                }
+
+        except Exception as e:
+            self.logger.error(f"Executor agent error: {e}")
+            tool = self._infer_tool_from_instruction(instruction)
+            return {
+                "tool": tool,
+                "args": self._get_default_args(tool, target),
+                "explanation": f"Error fallback: {str(e)}"
+            }
+
+    def reasoning_agent_analyze(self, execution_result: str, tool_used: str, iteration: int) -> dict:
+        """
+        Reasoning model analyzes execution results and decides next action.
+
+        Args:
+            execution_result: Output from the last tool execution
+            tool_used: Name of the tool that was just executed
+            iteration: Current iteration number
+
+        Returns:
+            Strategic decision with next action
+        """
+        state_summary = self._build_enumeration_state()
+        key_info = self._extract_key_info(execution_result, tool_used)
+
+        prompt = f"""ITERATION {iteration} ANALYSIS
+
+TARGET: {self.target}
+
+LAST TOOL EXECUTED: {tool_used}
+
+KEY FINDINGS:
+{key_info}
+
+CURRENT ENUMERATION STATE:
+{state_summary}
+
+Based on this information, determine the SINGLE most logical next step.
+
+Remember:
+- Don't repeat commands that have already been run
+- Match tools to their appropriate services
+- If files are visible, download them
+- If files are downloaded, read them with cat
+- Look for flags, credentials, and sensitive data
+
+Respond with valid JSON only."""
+
+        self.reasoning_history.append({"role": "user", "content": prompt})
+
+        # Trim history if needed
+        self.reasoning_history = self._trim_history(
+            self.reasoning_history,
+            self.config["max_history_length"]
+        )
+
+        try:
+            response = ollama.chat(
+                model=self.reasoning_model,
+                messages=[
+                    {"role": "system", "content": self.reasoning_prompt}
+                ] + self.reasoning_history,
+                format="json",
+                options={
+                    "temperature": self.config.get("temperature", 0.3),
+                    "num_predict": 500
+                }
+            )
+
+            content = response['message']['content']
+            self.reasoning_history.append({"role": "assistant", "content": content})
+
+            # Parse JSON response
+            decision = self._parse_json_response(content)
+
+            if not decision or "next_step" not in decision:
+                raise ValueError("Invalid decision structure")
+
+            # Validate and correct tool choice if needed
+            next_tool = decision.get("next_step", "")
+            target_info = decision.get("target", "")
+
+            if next_tool not in self.VALID_TOOLS and next_tool not in ["complete", "error"]:
+                self.logger.warning(f"Invalid tool suggested: {next_tool}")
+                decision = self._create_fallback_decision(tool_used, execution_result)
+            else:
+                # Correct tool-service mismatches
+                corrected_tool, correction_reason = self._correct_tool_choice(next_tool, target_info)
+                if corrected_tool != next_tool:
+                    decision["next_step"] = corrected_tool
+                    decision["rationale"] = correction_reason or decision.get("rationale", "")
+
+            return decision
+
+        except json.JSONDecodeError as e:
+            self.logger.warning(f"JSON parse error: {e}")
+            return self._create_fallback_decision(tool_used, execution_result)
+
+        except Exception as e:
+            self.logger.error(f"Reasoning agent error: {e}")
+            return self._create_fallback_decision(tool_used, execution_result)
+
+    def _parse_json_response(self, content: str) -> Optional[dict]:
+        """Robustly parse JSON from model response"""
+        content = content.strip()
+
+        # Remove markdown code blocks
+        if "```json" in content:
+            content = content.split("```json")[1].split("```")[0]
+        elif "```" in content:
+            parts = content.split("```")
+            if len(parts) >= 2:
+                content = parts[1]
+
+        # Find JSON object
+        start_idx = content.find('{')
+        end_idx = content.rfind('}')
+
+        if start_idx == -1 or end_idx == -1:
+            return None
+
+        json_str = content[start_idx:end_idx + 1]
+
+        # Try to parse
+        try:
+            return json.loads(json_str)
+        except json.JSONDecodeError:
+            # Try to fix common issues
+            json_str = json_str.replace("'", '"')  # Single to double quotes
+            json_str = re.sub(r',\s*}', '}', json_str)  # Trailing commas
+            json_str = re.sub(r',\s*]', ']', json_str)  # Trailing commas in arrays
+
+            try:
+                return json.loads(json_str)
+            except json.JSONDecodeError:
+                return None
 
     def execute_tool(self, tool_name: str, arguments: list) -> str:
         """Execute the actual pentesting tool"""
@@ -486,162 +773,309 @@ Respond with ONLY valid JSON. Ensure all JSON fields are complete and properly q
             "enum4linux": self.tools.enum4linux,
             "smbclient": self.tools.smbclient,
             "searchsploit": self.tools.searchsploit,
-            "nc": self.tools.nc
+            "nc": self.tools.nc,
+            "hydra": self.tools.hydra,
+            "ssh": self.tools.ssh,
+            "curl": self.tools.curl,
+            "dig": self.tools.dig,
+            "sqlmap": self.tools.sqlmap
         }
-        
+
         if tool_name not in tool_map:
-            return f"Error: Unknown tool '{tool_name}'"
-        
+            error_msg = f"Unknown tool: {tool_name}"
+            self.logger.error(error_msg)
+            return f"Error: {error_msg}"
+
         try:
+            self.logger.info(f"Executing: {tool_name} with args: {arguments}")
             result = tool_map[tool_name](args=arguments)
-            
+
             # Track downloaded files
-            if tool_name == "ftp" and "get" in str(arguments).lower():
-                for arg in arguments:
-                    if isinstance(arg, list):
-                        for cmd in arg:
-                            if "get" in cmd.lower():
-                                filename = cmd.split()[-1] if len(cmd.split()) > 1 else "unknown"
-                                if filename not in self.downloaded_files:
-                                    self.downloaded_files.append(filename)
-            
+            if tool_name == "ftp" and arguments:
+                self._track_ftp_downloads(arguments, result)
+
+            # Check for flags in output
+            self._check_for_flags(result)
+
+            # Check for credentials
+            self._check_for_credentials(result)
+
             return result
+
         except Exception as e:
-            return f"Error executing {tool_name}: {str(e)}"
+            error_msg = f"Error executing {tool_name}: {str(e)}"
+            self.logger.error(error_msg)
+            return error_msg
+
+    def _track_ftp_downloads(self, arguments: list, result: str):
+        """Track files downloaded via FTP"""
+        if len(arguments) > 1 and isinstance(arguments[1], list):
+            for cmd in arguments[1]:
+                if "get" in cmd.lower():
+                    parts = cmd.split()
+                    if len(parts) >= 2:
+                        filename = parts[-1]
+                        if filename not in self.downloaded_files:
+                            self.downloaded_files.append(filename)
+                            self.logger.info(f"Downloaded file: {filename}")
+
+    def _check_for_flags(self, output: str):
+        """Check output for CTF flags"""
+        flag_patterns = [
+            r'HTB\{[^}]+\}',
+            r'flag\{[^}]+\}',
+            r'FLAG\{[^}]+\}',
+            r'ctf\{[^}]+\}'
+        ]
+
+        for pattern in flag_patterns:
+            matches = re.findall(pattern, output, re.IGNORECASE)
+            for match in matches:
+                finding = {
+                    "severity": "CRITICAL",
+                    "description": f"FLAG FOUND: {match}",
+                    "evidence": match
+                }
+                if finding not in self.findings:
+                    self.findings.append(finding)
+                    self.logger.info(f"FLAG FOUND: {match}")
+                    print(f"\n{Colors.GREEN}{Colors.BOLD}FLAG FOUND: {match}{Colors.ENDC}\n")
+
+    def _check_for_credentials(self, output: str):
+        """Check output for potential credentials"""
+        cred_patterns = [
+            r'username[:\s]*([^\s]+)',
+            r'password[:\s]*([^\s]+)',
+            r'user[:\s]*([^\s]+)',
+            r'pass[:\s]*([^\s]+)'
+        ]
+
+        # Look for common credential formats
+        for pattern in cred_patterns:
+            matches = re.findall(pattern, output, re.IGNORECASE)
+            if matches:
+                self.logger.debug(f"Potential credentials found: {matches}")
 
     def run(self, target: str):
         """
-        Run dual-model autonomous pentesting agent
-        
+        Run the dual-model autonomous pentesting agent.
+
         Args:
             target: Target IP address
         """
+        self.target = target
+
+        # Banner
         print(f"""
-{'='*80}
-DUAL-MODEL HTB PENTESTING AGENT
-{'='*80}
+{Colors.CYAN}{'='*80}
+   HTB AGENT - Autonomous Penetration Testing
+{'='*80}{Colors.ENDC}
 
-Target: {target}
-Reasoning Model: {self.reasoning_model}
-Executor Model: {self.executor_model}
+{Colors.BOLD}Target:{Colors.ENDC} {target}
+{Colors.BOLD}Reasoning Model:{Colors.ENDC} {self.reasoning_model}
+{Colors.BOLD}Executor Model:{Colors.ENDC} {self.executor_model}
+{Colors.BOLD}Log File:{Colors.ENDC} {self.log_file}
 
-{'='*80}
+{Colors.CYAN}{'='*80}{Colors.ENDC}
 """)
-        
-        max_iterations = 25
-        
-        # ITERATION 0: EXECUTOR STARTS WITH INITIAL NMAP
-        print(f"\n{'─'*80}")
+
+        self.logger.info(f"Starting reconnaissance on {target}")
+
+        max_iterations = self.config["max_iterations"]
+
+        # ITERATION 0: Initial nmap scan
+        print(f"\n{Colors.CYAN}{'─'*80}")
         print(f"ITERATION 0: INITIAL RECONNAISSANCE")
-        print(f"{'─'*80}\n")
-        
-        print(f"{Colors.GREEN}EXECUTOR MODEL: Starting with initial nmap scan{Colors.ENDC}\n")
-        
+        print(f"{'─'*80}{Colors.ENDC}\n")
+
+        print(f"{Colors.GREEN}[EXECUTOR] Starting initial nmap scan{Colors.ENDC}\n")
+
         execution = self.executor_agent_execute(
-            instruction="Perform initial nmap scan with service version detection and default scripts",
+            instruction="Perform initial nmap scan with service version detection and default scripts on all common ports",
             target=target
         )
-        
+
         print(f"{Colors.GREEN}Tool: {execution.get('tool')}")
-        print(f"Arguments: {execution.get('args')}{Colors.ENDC}\n")
-        
+        print(f"Args: {execution.get('args')}{Colors.ENDC}\n")
+
         tool = execution.get('tool')
         args = execution.get('args', [])
-        
+
         result = self.execute_tool(tool, args)
-        
+
+        # Parse discovered services
+        if tool == "nmap":
+            self.discovered_services = self._parse_services_from_nmap(result)
+            self.logger.info(f"Discovered {len(self.discovered_services)} services")
+
         self.completed_actions.append({
             "iteration": 0,
             "tool": tool,
             "args": args
         })
-        
-        # Parse services
-        if "open" in result.lower():
-            for line in result.split('\n'):
-                if "/tcp" in line or "/udp" in line:
-                    self.discovered_services.append(line.strip())
-        
-        # MAIN LOOP
+
+        # Main loop
         for iteration in range(1, max_iterations + 1):
-            print(f"\n{'─'*80}")
+            print(f"\n{Colors.CYAN}{'─'*80}")
             print(f"ITERATION {iteration}/{max_iterations}")
-            print(f"{'─'*80}\n")
-            
-            # REASONING analyzes
-            print(f"{Colors.BLUE}REASONING MODEL: Analyzing results{Colors.ENDC}\n")
+            print(f"{'─'*80}{Colors.ENDC}\n")
+
+            # Reasoning phase
+            print(f"{Colors.BLUE}[REASONING] Analyzing results...{Colors.ENDC}\n")
             decision = self.reasoning_agent_analyze(result, tool, iteration)
-            
+
+            # Check for completion
             if decision.get("status") == "complete":
-                print(f"\n{'='*80}")
+                print(f"\n{Colors.GREEN}{'='*80}")
                 print("RECONNAISSANCE COMPLETE")
-                print(f"{'='*80}\n")
-                print(f"{Colors.BLUE}Understanding: {decision.get('understanding', 'N/A')}{Colors.ENDC}")
+                print(f"{'='*80}{Colors.ENDC}\n")
+                print(f"Understanding: {decision.get('understanding', 'N/A')}")
+                self.logger.info("Reconnaissance complete")
                 break
-            
+
             if decision.get("status") == "error":
-                print(f"{Colors.RED}ERROR: Reasoning model error. Stopping.{Colors.ENDC}")
+                print(f"{Colors.RED}ERROR: {decision.get('understanding', 'Unknown error')}{Colors.ENDC}")
+                self.logger.error(f"Reasoning error: {decision.get('understanding')}")
                 break
-            
-            print(f"{Colors.BLUE}Understanding: {decision.get('understanding', 'N/A')[:300]}")
+
+            # Display decision
+            print(f"{Colors.BLUE}Understanding: {decision.get('understanding', 'N/A')[:200]}")
             print(f"Next Step: {decision.get('next_step', 'N/A')}")
-            print(f"Rationale: {decision.get('rationale', 'N/A')[:300]}")
+            print(f"Rationale: {decision.get('rationale', 'N/A')[:200]}")
             print(f"Target: {decision.get('target', 'N/A')}{Colors.ENDC}\n")
-            
-            # EXECUTOR executes
-            print(f"{Colors.GREEN}EXECUTOR MODEL: Preparing command{Colors.ENDC}\n")
-            
+
+            # Execution phase
+            print(f"{Colors.GREEN}[EXECUTOR] Preparing command...{Colors.ENDC}\n")
+
             instruction = f"Execute {decision.get('next_step')} for {decision.get('target')}. {decision.get('rationale', '')}"
             execution = self.executor_agent_execute(instruction, target)
-            
+
             print(f"{Colors.GREEN}Tool: {execution.get('tool')}")
-            print(f"Arguments: {execution.get('args')}{Colors.ENDC}\n")
-            
+            print(f"Args: {execution.get('args')}{Colors.ENDC}\n")
+
             tool = execution.get('tool')
             args = execution.get('args', [])
-            
-            if tool and tool != "error":
+
+            if tool and tool not in ["error", "complete"]:
                 result = self.execute_tool(tool, args)
-                
+
                 self.completed_actions.append({
                     "iteration": iteration,
                     "tool": tool,
                     "args": args
                 })
+
+                # Update services if nmap
+                if tool == "nmap" and "open" in result.lower():
+                    new_services = self._parse_services_from_nmap(result)
+                    for svc in new_services:
+                        if svc not in self.discovered_services:
+                            self.discovered_services.append(svc)
             else:
-                print(f"{Colors.RED}WARNING: Skipping execution due to error{Colors.ENDC}\n")
-                result = "Error in execution"
-        
+                print(f"{Colors.YELLOW}Skipping execution{Colors.ENDC}\n")
+                result = "Execution skipped"
+
         else:
-            print(f"\n{Colors.YELLOW}WARNING: Maximum iterations reached{Colors.ENDC}")
-        
+            print(f"\n{Colors.YELLOW}Maximum iterations ({max_iterations}) reached{Colors.ENDC}")
+            self.logger.warning("Maximum iterations reached")
+
         # Summary
-        print(f"\n{'='*80}")
-        print("EXECUTION SUMMARY")
-        print(f"{'='*80}")
-        print(f"Total actions: {len(self.completed_actions)}")
-        print(f"Services found: {len(self.discovered_services)}")
-        print(f"Files downloaded: {len(self.downloaded_files)}")
-        print(f"{'='*80}\n")
+        self._print_summary()
+
+    def _print_summary(self):
+        """Print execution summary"""
+        print(f"""
+{Colors.CYAN}{'='*80}
+EXECUTION SUMMARY
+{'='*80}{Colors.ENDC}
+
+{Colors.BOLD}Statistics:{Colors.ENDC}
+  - Total actions: {len(self.completed_actions)}
+  - Services found: {len(self.discovered_services)}
+  - Files downloaded: {len(self.downloaded_files)}
+  - Findings: {len(self.findings)}
+
+{Colors.BOLD}Discovered Services:{Colors.ENDC}""")
+
+        for svc in self.discovered_services:
+            print(f"  - {svc['port']}/{svc['protocol']}: {svc['service']} {svc.get('version', '')}")
+
+        if self.downloaded_files:
+            print(f"\n{Colors.BOLD}Downloaded Files:{Colors.ENDC}")
+            for f in self.downloaded_files:
+                print(f"  - {f}")
+
+        if self.findings:
+            print(f"\n{Colors.BOLD}Findings:{Colors.ENDC}")
+            for finding in self.findings:
+                color = Colors.RED if finding['severity'] == 'CRITICAL' else Colors.YELLOW
+                print(f"  {color}[{finding['severity']}] {finding['description']}{Colors.ENDC}")
+
+        print(f"\n{Colors.BOLD}Log File:{Colors.ENDC} {self.log_file}")
+        print(f"{Colors.CYAN}{'='*80}{Colors.ENDC}\n")
+
+        self.logger.info(f"Summary: {len(self.completed_actions)} actions, {len(self.discovered_services)} services, {len(self.findings)} findings")
+
+
+def main():
+    """Main entry point"""
+    import sys
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        description="HTB Agent - Autonomous Penetration Testing Agent",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  python main.py 10.10.10.5
+  python main.py 10.10.10.5 --reasoning-model deepseek-r1:7b --executor-model llama3.2
+  python main.py 10.10.10.5 --max-iterations 50
+        """
+    )
+
+    parser.add_argument("target", help="Target IP address")
+    parser.add_argument("--reasoning-model", "-r", default="deepseek-r1:7b",
+                        help="Model for strategic reasoning (default: deepseek-r1:7b)")
+    parser.add_argument("--executor-model", "-e", default="llama3.2",
+                        help="Model for tool execution (default: llama3.2)")
+    parser.add_argument("--max-iterations", "-m", type=int, default=30,
+                        help="Maximum iterations (default: 30)")
+    parser.add_argument("--results-dir", "-o", default="/results",
+                        help="Directory for results and logs (default: /results)")
+
+    args = parser.parse_args()
+
+    # Validate target IP
+    target = args.target
+    parts = target.split('.')
+    if len(parts) != 4 or not all(p.isdigit() and 0 <= int(p) <= 255 for p in parts):
+        print(f"{Colors.RED}ERROR: Invalid IP address format: {target}{Colors.ENDC}")
+        sys.exit(1)
+
+    # Create configuration
+    config = {
+        "max_iterations": args.max_iterations,
+        "results_dir": args.results_dir
+    }
+
+    # Create and run agent
+    agent = HTBAgent(
+        reasoning_model=args.reasoning_model,
+        executor_model=args.executor_model,
+        config=config
+    )
+
+    try:
+        agent.run(target)
+    except KeyboardInterrupt:
+        print(f"\n{Colors.YELLOW}Interrupted by user{Colors.ENDC}")
+        agent._print_summary()
+        sys.exit(0)
+    except Exception as e:
+        print(f"{Colors.RED}Fatal error: {e}{Colors.ENDC}")
+        logging.exception("Fatal error")
+        sys.exit(1)
 
 
 if __name__ == "__main__":
-    import sys
-    
-    if len(sys.argv) != 2:
-        print("Usage: python main.py <target_ip>")
-        sys.exit(1)
-    
-    target = sys.argv[1]
-    
-    parts = target.split('.')
-    if len(parts) != 4 or not all(p.isdigit() and 0 <= int(p) <= 255 for p in parts):
-        print(f"ERROR: Invalid IP address format: {target}")
-        sys.exit(1)
-    
-    agent = HTBAgent(
-        reasoning_model="deepseek-r1:7b",
-        executor_model="llama3.2"
-    )
-    
-    agent.run(target)
+    main()
