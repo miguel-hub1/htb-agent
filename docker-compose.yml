@@ -1,4 +1,5 @@
 services:
+  # Ollama LLM Server
   ollama:
     image: ollama/ollama:latest
     container_name: ollama
@@ -8,34 +9,90 @@ services:
       - "11434:11434"
     networks:
       - htb-network
+    restart: unless-stopped
 
-    # ✅ GPU EN WINDOWS
-    gpus: all
+    # Health check to ensure Ollama is ready
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:11434/api/tags"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
 
+    # GPU support (uncomment based on your setup)
+    # For NVIDIA GPUs:
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+    # Resource limits for Ollama
+    # Adjust based on your system
+    # mem_limit: 16g
+    # cpus: '4'
+
+  # HTB Agent Container
   agent:
     build:
       context: .
       dockerfile: Dockerfile.agent
     container_name: htb-agent
     depends_on:
-      - ollama
+      ollama:
+        condition: service_healthy
     volumes:
       - ./agent:/app
       - ./results:/results
+    working_dir: /app
     environment:
       - OLLAMA_HOST=http://ollama:11434
+      - PYTHONUNBUFFERED=1
+      - TERM=xterm-256color
     networks:
       - htb-network
+
+    # Network capabilities for scanning tools
     cap_add:
       - NET_ADMIN
       - NET_RAW
+      - SYS_PTRACE
+
+    # Security options
+    security_opt:
+      - seccomp:unconfined
+
+    # Keep container running
     stdin_open: true
     tty: true
+    restart: unless-stopped
+
+    # Health check for agent container
+    healthcheck:
+      test: ["CMD", "python", "-c", "import ollama; print('ok')"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+    # Resource limits
+    # Adjust based on your system
+    # mem_limit: 4g
+    # cpus: '2'
+
+    # Default command (keeps container alive)
     command: tail -f /dev/null
 
 volumes:
   ollama_data:
+    driver: local
 
 networks:
   htb-network:
     driver: bridge
+    ipam:
+      driver: default
+      config:
+        - subnet: 172.28.0.0/16

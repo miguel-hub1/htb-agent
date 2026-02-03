@@ -1,0 +1,146 @@
+# HTB Agent Configuration
+# =======================
+# This file contains default configuration for the HTB Agent.
+# Command line arguments will override these settings.
+
+# Model Configuration
+models:
+  # Model for strategic reasoning and decision making
+  # Recommended: deepseek-r1:7b, llama3.1:8b, mistral:7b
+  reasoning: "deepseek-r1:7b"
+
+  # Model for tool execution and tactical operations
+  # Recommended: llama3.2, llama3.2:3b (faster), llama3.1:8b
+  executor: "llama3.2"
+
+  # LLM generation parameters
+  temperature: 0.3        # Lower = more focused (0.1-1.0)
+  num_predict: 500        # Max tokens to generate
+
+# Agent Configuration
+agent:
+  # Maximum iterations before stopping
+  max_iterations: 30
+
+  # Maximum conversation history length (per model)
+  # Keeps recent context while preventing overflow
+  max_history_length: 20
+
+# Tool Timeouts (in seconds)
+timeouts:
+  default: 300          # 5 minutes
+  nmap: 600             # 10 minutes (thorough scans take time)
+  nmap_full: 1200       # 20 minutes (full port scan)
+  gobuster: 600         # 10 minutes
+  nikto: 900            # 15 minutes (nikto is slow)
+  hydra: 600            # 10 minutes
+  sqlmap: 900           # 15 minutes
+  whatweb: 120          # 2 minutes
+  ftp: 120              # 2 minutes
+  ssh: 60               # 1 minute
+  nc: 30                # 30 seconds
+  searchsploit: 60      # 1 minute
+  curl: 60              # 1 minute
+  dig: 30               # 30 seconds
+
+# Wordlist Paths
+wordlists:
+  directories: "/usr/share/wordlists/dirb/common.txt"
+  directories_large: "/usr/share/wordlists/dirbuster/directory-list-2.3-medium.txt"
+  passwords: "/usr/share/wordlists/rockyou.txt"
+  usernames: "/usr/share/wordlists/metasploit/unix_users.txt"
+  subdomains: "/usr/share/wordlists/seclists/Discovery/DNS/subdomains-top1million-5000.txt"
+  extensions: "php,html,txt,asp,aspx,jsp,bak,old,config"
+
+# Output Configuration
+output:
+  # Directory for results and logs
+  results_dir: "/results"
+
+  # Log level: DEBUG, INFO, WARNING, ERROR
+  log_level: "INFO"
+
+  # Save detailed scan results
+  save_raw_output: true
+
+# Nmap Default Options
+nmap:
+  # Initial scan options
+  initial_scan: ["-sV", "-sC", "-T4"]
+
+  # Full port scan options
+  full_scan: ["-p-", "-sV", "-T4"]
+
+  # UDP scan options
+  udp_scan: ["-sU", "--top-ports", "100"]
+
+  # Script categories to use
+  script_categories:
+    ftp: ["ftp-anon", "ftp-bounce", "ftp-vsftpd-backdoor"]
+    smb: ["smb-enum-shares", "smb-enum-users", "smb-vuln-*"]
+    ssh: ["ssh-auth-methods", "ssh-hostkey"]
+    http: ["http-enum", "http-vuln-*", "http-methods"]
+    mysql: ["mysql-info", "mysql-enum"]
+    vuln: ["vuln"]
+
+# Service-to-Tool Mapping
+# Defines which tools are appropriate for each service
+service_mapping:
+  ftp:
+    ports: [21]
+    tools: ["ftp", "nmap"]
+    scripts: ["ftp-anon", "ftp-bounce"]
+
+  ssh:
+    ports: [22]
+    tools: ["ssh", "hydra", "nmap"]
+    scripts: ["ssh-auth-methods"]
+
+  http:
+    ports: [80, 8080, 8000, 3000]
+    tools: ["whatweb", "gobuster", "nikto", "curl", "sqlmap"]
+    scripts: ["http-enum", "http-vuln-*"]
+
+  https:
+    ports: [443, 8443]
+    tools: ["whatweb", "gobuster", "nikto", "curl", "sqlmap"]
+    scripts: ["http-enum", "ssl-cert"]
+
+  smb:
+    ports: [139, 445]
+    tools: ["enum4linux", "smbclient", "nmap"]
+    scripts: ["smb-enum-shares", "smb-enum-users"]
+
+  dns:
+    ports: [53]
+    tools: ["dig", "nmap"]
+    scripts: ["dns-zone-transfer"]
+
+  mysql:
+    ports: [3306]
+    tools: ["nmap", "sqlmap"]
+    scripts: ["mysql-info", "mysql-enum"]
+
+# Flag Patterns
+# Regular expressions to detect CTF flags
+flag_patterns:
+  - 'HTB\{[^}]+\}'
+  - 'flag\{[^}]+\}'
+  - 'FLAG\{[^}]+\}'
+  - 'ctf\{[^}]+\}'
+
+# Security Settings
+security:
+  # Prevent certain dangerous operations
+  block_path_traversal: true
+
+  # Maximum file size to read (bytes)
+  max_file_size: 10485760  # 10MB
+
+  # Sensitive file patterns to flag but not automatically display
+  sensitive_patterns:
+    - "shadow"
+    - "passwd"
+    - ".ssh/id_"
+    - ".env"
+    - "credentials"
